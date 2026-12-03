@@ -3,7 +3,7 @@
 """Simple conversion strategy for single-column fiction books."""
 
 from pathlib import Path
-from typing import List, Tuple, Dict
+from typing import List, Tuple, Dict, Optional
 import re
 from collections import Counter
 import fitz  # PyMuPDF
@@ -17,6 +17,7 @@ from conversion.models import (
     ImageOptimizationConfig,
 )
 from core.pdf_extractor import PDFExtractor
+from validation.text_canonicalizer import canonicalize
 from conversion.detectors.models import TextBlock
 from conversion.detectors.reading_order.y_sorter import YSorter
 from conversion.detectors.reading_order.xy_cut_sorter import XYCutSorter
@@ -25,6 +26,13 @@ from conversion.detectors.structure_classifier import StructureClassifier
 from conversion.detectors.structure_builder import StructureBuilder
 from conversion.detectors.footnote_detector import FootnoteDetector
 from conversion.detectors.endnote_formatter import EndnoteFormatter
+
+
+# Title of the section holding images that precede the first chapter.
+COVER_TITLES = {"pt": "Capa", "es": "Portada", "en": "Cover", "fr": "Couverture", "de": "Umschlag", "it": "Copertina"}
+
+# Formats EPUB readers display natively; anything else is transcoded.
+SUPPORTED_IMAGE_FORMATS = frozenset({"png", "jpeg", "jpg", "gif"})
 
 
 class SimpleStrategy(BaseStrategy):
@@ -52,6 +60,7 @@ class SimpleStrategy(BaseStrategy):
         with PDFExtractor(pdf_path) as extractor:
             self._keep_margin_noise_only(extractor)
             blocks = extractor.get_structural_blocks()
+            blocks = self._refine_blocks_from_lines(extractor, blocks)
 
         # Step 2: Extract images from PDF
         images = self._extract_images(pdf_path)
@@ -139,6 +148,93 @@ class SimpleStrategy(BaseStrategy):
         extractor.noise_patterns = [
             p for i, p in enumerate(patterns) if total[i] == 0 or in_margin[i] * 2 >= total[i]
         ]
+
+    @staticmethod
+    def _refine_blocks_from_lines(extractor, blocks: List[TextBlock], ratio: float = 1.5) -> List[TextBlock]:
+        """
+        Recover line-level detail the extractor's block summary loses.
+
+        Records where each block's first line starts (x0 of the block is the
+        minimum over all lines, so a first-line paragraph indent disappears),
+        and splits blocks whose lines jump sharply in font size.
+
+        PyMuPDF often groups a small section label with the huge title below it
+        ("04 / ESTUDO DE CASO" + "O Modelo de Macron"). The extractor then gives
+        the whole block the font that covers most characters, so a short title
+        inherits the label's small size and is no longer seen as a heading.
+        Each run of lines with similar size becomes its own block.
+        """
+        doc = getattr(extractor, "doc", None)
+        if not isinstance(doc, fitz.Document) or not blocks:
+            return blocks
+        patterns = getattr(extractor, "noise_patterns", None) or []
+
+        def key(page, bbox):
+            return (page, *(round(v, 1) for v in bbox))
+
+        index = {key(b.page, (b.x0, b.y0, b.x1, b.y1)): i for i, b in enumerate(blocks)}
+        replacements: Dict[int, List[TextBlock]] = {}
+
+        for page_num, page in enumerate(doc, start=1):
+            for raw in page.get_text("dict").get("blocks", []):
+                if raw.get("type") != 0:
+                    continue
+                target = index.get(key(page_num, raw["bbox"]))
+                if target is None:
+                    continue
+                text_lines = [ln for ln in raw.get("lines", []) if any(
+                    sp.get("text", "").strip() for sp in ln.get("spans", []))]
+                if text_lines:
+                    blocks[target].first_line_x0 = text_lines[0]["bbox"][0]
+                runs: List[List[dict]] = []
+                prev_size = None
+                for line in raw.get("lines", []):
+                    spans = [sp for sp in line.get("spans", []) if sp.get("text", "").strip()]
+                    if not spans:
+                        continue
+                    size = max(spans, key=lambda sp: len(sp["text"]))["size"]
+                    if prev_size and max(size, prev_size) / max(min(size, prev_size), 0.1) < ratio:
+                        runs[-1].append(line)
+                    else:
+                        runs.append([line])
+                    prev_size = size
+                if len(runs) < 2:
+                    continue
+
+                pieces: List[TextBlock] = []
+                for run in runs:
+                    fonts: Counter = Counter()
+                    flags: Counter = Counter()
+                    text = ""
+                    for line in run:
+                        for sp in line["spans"]:
+                            if not sp["text"].strip():
+                                continue
+                            text += sp["text"] + " "
+                            fonts[(sp["font"], sp["size"])] += len(sp["text"])
+                            flags[sp["flags"]] += len(sp["text"])
+                    for pattern in patterns:
+                        text = pattern.sub("", text)
+                    text = " ".join(canonicalize(text).split())
+                    if not text:
+                        continue
+                    (font, size), flag = fonts.most_common(1)[0][0], flags.most_common(1)[0][0]
+                    x0 = min(ln["bbox"][0] for ln in run)
+                    y0 = min(ln["bbox"][1] for ln in run)
+                    x1 = max(ln["bbox"][2] for ln in run)
+                    y1 = max(ln["bbox"][3] for ln in run)
+                    pieces.append(TextBlock(text=text, page=page_num, x0=x0, y0=y0, x1=x1, y1=y1,
+                                            font_name=font, font_size=size, flags=flag,
+                                            first_line_x0=run[0]["bbox"][0]))
+                if pieces:
+                    replacements[target] = pieces
+
+        if not replacements:
+            return blocks
+        out: List[TextBlock] = []
+        for i, block in enumerate(blocks):
+            out.extend(replacements.get(i, [block]))
+        return out
 
     def _render_vector_regions(
         self, doc, pages: List[int], min_paths: int = 20, gap: float = 12.0
@@ -271,11 +367,14 @@ class SimpleStrategy(BaseStrategy):
                         if not image_data:
                             continue
 
-                        if ext not in ["png", "jpeg", "jpg", "gif"]:
-                            print(
-                                f"Warning: Unsupported image format '{ext}' on page {page_num}; skipping."
-                            )
-                            continue
+                        if ext not in SUPPORTED_IMAGE_FORMATS:
+                            converted = self._transcode(doc, xref, image_data)
+                            if converted is None:
+                                print(
+                                    f"Warning: Unsupported image format '{ext}' on page {page_num}; skipping."
+                                )
+                                continue
+                            image_data, ext = converted
 
                         image_resource = ImageResource(
                             id=f"img-page-{page_num}-{img_index}",
@@ -305,16 +404,20 @@ class SimpleStrategy(BaseStrategy):
                         try:
                             base_image = doc.extract_image(xref)
                             ext = base_image.get("ext", "png")
-                            if ext not in ["png", "jpeg", "jpg", "gif"]:
-                                print(
-                                    f"Warning: Unsupported image format '{ext}' on page {page_num}; skipping."
-                                )
-                                continue
+                            data = base_image["image"]
+                            if ext not in SUPPORTED_IMAGE_FORMATS:
+                                converted = self._transcode(doc, xref, data)
+                                if converted is None:
+                                    print(
+                                        f"Warning: Unsupported image format '{ext}' on page {page_num}; skipping."
+                                    )
+                                    continue
+                                data, ext = converted
 
                             image_resource = ImageResource(
                                 id=f"img-page-{page_num}-fallback-{img_index}",
                                 filename=f"image{len(images)+1:03d}.{ext}",
-                                data=base_image["image"],
+                                data=data,
                                 format=ext,
                                 width=base_image["width"],
                                 height=base_image["height"],
@@ -329,6 +432,27 @@ class SimpleStrategy(BaseStrategy):
             doc.close()
 
         return images
+
+    @staticmethod
+    def _transcode(doc, xref: int, raw: bytes) -> Optional[Tuple[bytes, str]]:
+        """
+        Re-encode an image EPUB readers can't display (JPEG 2000, JBIG2, ...).
+        Opaque images become JPEG (photos would bloat as PNG); images with an
+        alpha channel become PNG. Decoding through a Pixmap also normalises
+        CMYK to RGB. Returns None when the image can't be decoded.
+        """
+        try:
+            pix = fitz.Pixmap(doc, xref) if xref else fitz.Pixmap(raw)
+            if pix.colorspace and pix.colorspace.n > 3:
+                pix = fitz.Pixmap(fitz.csRGB, pix)
+            smask = doc.extract_image(xref).get("smask") if xref else 0
+            if smask and not pix.alpha:
+                pix = fitz.Pixmap(pix, fitz.Pixmap(doc, smask))  # transparency lives in a separate mask
+            if pix.alpha:
+                return pix.tobytes("png"), "png"
+            return pix.tobytes("jpeg", jpg_quality=90), "jpeg"
+        except Exception:
+            return None
 
     def _optimize_images(
         self,
@@ -426,6 +550,8 @@ class SimpleStrategy(BaseStrategy):
     # Letters incl. accented ones; hyphenated compounds kept as one token.
     _WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
     # Line-break hyphenation left by the extractor: "territóri- os".
+    # Only , . ) — languages such as French put a space before ; : ! ?
+    _SPACE_BEFORE_PUNCT_RE = re.compile(r"(?<=[^\s(\[{]) +([,.)])(?=\s|$)")
     _BROKEN_WORD_RE = re.compile(r"([^\W\d_]+)-\s+([^\W\d_A-Z][^\W\d_]*)")
     # Drop cap glued to the end of the preceding short line: "... Renan Santos O".
     _TRAILING_DROP_CAP_RE = re.compile(r"^(.{1,60}?[^\s.:;!?])\s+([A-ZÀ-Ý])$")
@@ -484,7 +610,7 @@ class SimpleStrategy(BaseStrategy):
                 block.text = self._attach_drop_cap(pending_cap, text)
                 pending_cap = None
 
-            block.text = self.dehyphenate(block.text)
+            block.text = self.tidy_text(block.text)
             cleaned.append(block)
 
         return cleaned
@@ -498,6 +624,11 @@ class SimpleStrategy(BaseStrategy):
         if word and vocab[(cap + word).lower()] > 0 and vocab[word] <= 1:
             return cap + text
         return f"{cap} {text}"
+
+    def tidy_text(self, text: str) -> str:
+        """Dehyphenate and drop the space PyMuPDF leaves between a styled span and
+        the punctuation after it ("Abundance , obra" -> "Abundance, obra")."""
+        return self._SPACE_BEFORE_PUNCT_RE.sub(r"\1", self.dehyphenate(text))
 
     def dehyphenate(self, text: str) -> str:
         """Join words split by line-break hyphenation, keeping real compounds."""
@@ -627,16 +758,28 @@ class SimpleStrategy(BaseStrategy):
         config
     ) -> List[Chapter]:
         image_by_index = self._index_images(images)
+        front_images, images = self._split_front_images(chapters, images)
+        first_idx = 2 if front_images else 1  # chapterN.xhtml numbering shifts
+        for img in front_images:
+            img.chapter_index = 1
         chapter_index_map: Dict[int, int] = {}
-        for idx, chapter in enumerate(chapters, start=1):
+        for idx, chapter in enumerate(chapters, start=first_idx):
             self._map_chapter_indices(chapter, idx, chapter_index_map)
 
         images_by_chapter = self._assign_images_to_chapters(chapters, images, chapter_index_map)
-        endnotes_filename = self._get_endnotes_filename(chapters)
+        endnotes_filename = self._get_endnotes_filename(chapters, first_idx)
         footnote_patterns = getattr(getattr(config, "footnote_processing", None), "patterns", None)
 
         rendered = []
-        for idx, chapter in enumerate(chapters, start=1):
+        if front_images:
+            language = getattr(getattr(config, "metadata", None), "language", "") or ""
+            rendered.append(Chapter(
+                title=COVER_TITLES.get(str(language)[:2].lower(), "Cover"),
+                level=1,
+                content="\n".join(self._render_image_html(img) for img in front_images),
+                footnotes=[],
+            ))
+        for idx, chapter in enumerate(chapters, start=first_idx):
             if getattr(chapter, "is_endnotes", False):
                 formatter = EndnoteFormatter()
                 html = formatter.format_endnotes(chapter.content_blocks)
@@ -716,8 +859,29 @@ class SimpleStrategy(BaseStrategy):
             for sub in getattr(chapter, "subchapters", []):
                 self._collect_chapter_blocks([sub], bucket)
 
-    def _get_endnotes_filename(self, chapters) -> str | None:
-        for idx, chapter in enumerate(chapters, start=1):
+    @staticmethod
+    def _split_front_images(chapters, images: List[ImageResource]) -> Tuple[List[ImageResource], List[ImageResource]]:
+        """
+        Separate images from pages before the first chapter's text (the cover).
+
+        The EPUB builder writes each chapter's title before its content, so
+        without this the cover would appear below the first chapter heading.
+        """
+        if not chapters or not images:
+            return [], images
+        pages = [
+            b.original_block.page
+            for b in getattr(chapters[0], "content_blocks", [])
+            if isinstance(getattr(getattr(b, "original_block", None), "page", None), int)
+        ]
+        if not pages:
+            return [], images
+        first_page = min(pages)
+        front = [img for img in images if img.page_num < first_page]
+        return front, [img for img in images if img.page_num >= first_page]
+
+    def _get_endnotes_filename(self, chapters, first_idx: int = 1) -> str | None:
+        for idx, chapter in enumerate(chapters, start=first_idx):
             if getattr(chapter, "is_endnotes", False):
                 return f"chapter{idx}.xhtml"
         return None
@@ -796,7 +960,7 @@ class SimpleStrategy(BaseStrategy):
             if not current_paragraph:
                 return
             # Paragraphs joined across blocks can carry "word- next" splits too.
-            escaped = self._escape_html(self.dehyphenate(current_paragraph.strip()))
+            escaped = self._escape_html(self.tidy_text(current_paragraph.strip()))
             escaped = self._link_figure_refs(escaped, image_by_index, chapter_file_index)
             if detector:
                 escaped = detector.convert_to_hyperlinks(escaped, endnotes_filename)
@@ -912,6 +1076,12 @@ class SimpleStrategy(BaseStrategy):
         line_height = font_size * 1.25
         indent_delta = curr_block.x0 - prev_block.x0
         indent_threshold = font_size * 1.2
+
+        # First line indented relative to the block's own body: a new paragraph,
+        # even when the layout leaves no extra space between paragraphs.
+        first_x0 = getattr(curr_block, "first_line_x0", None)
+        if prev_ends_sentence and isinstance(first_x0, (int, float)) and first_x0 - curr_block.x0 >= font_size * 0.5:
+            return False
 
         if gap > line_height * 1.5:
             return False

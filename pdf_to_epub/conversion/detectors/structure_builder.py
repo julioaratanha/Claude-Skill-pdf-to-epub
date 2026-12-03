@@ -379,6 +379,16 @@ class StructureBuilder:
                     last_merged = block.original_block
                     # We skip appending this block to 'merged' list efficiently
                     continue
+                elif self._is_kicker(current_header, last_merged, block):
+                    # Small label right above a bigger heading ("01 / CASE STUDY"
+                    # over the chapter title): fold it into that heading.
+                    kicker = current_header.original_block.text.strip()
+                    title = block.original_block.text.strip()
+                    if kicker.casefold() != title.casefold():
+                        block.original_block.text = f"{kicker} — {title}"
+                    merged[-1] = block
+                    current_header = block
+                    last_merged = block.original_block
                 else:
                     # New header (or different level)
                     current_header = block
@@ -390,6 +400,26 @@ class StructureBuilder:
                 merged.append(block)
                 
         return merged
+
+    @classmethod
+    def _is_kicker(cls, header, last_merged, block, max_len: int = 60, size_ratio: float = 1.5) -> bool:
+        """True when `header` is a short label set in a much smaller font
+        directly above the higher-level heading `block` on the same page."""
+        if header is None or last_merged is not header.original_block:
+            return False
+        label, title = header.original_block, block.original_block
+        try:
+            if int(header.role[1:]) <= int(block.role[1:]):
+                return False
+            if label.page != title.page or float(title.y0) <= float(label.y0):
+                return False
+            if float(title.font_size) < float(label.font_size) * size_ratio:
+                return False
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if len(label.text.strip()) > max_len:
+            return False
+        return cls._is_vertically_adjacent(label, title)
 
     @staticmethod
     def _is_vertically_adjacent(prev, curr) -> bool:

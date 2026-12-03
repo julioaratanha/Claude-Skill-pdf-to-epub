@@ -277,3 +277,147 @@ def test_heading_ending_in_letter_keeps_it_when_not_recurring():
     blocks = [tb("Apêndice A", font="Label", size=14), tb("Texto do apêndice começa aqui " + LONG, y0=20, y1=30)]
     out = SimpleStrategy()._clean_text(blocks)
     assert out[0].text == "Apêndice A"
+
+
+# ------------------------------------------- line-level refinement / images
+
+@pytest.fixture
+def layered_pdf(tmp_path):
+    """Label + big title in one PyMuPDF block, then a first-line-indented paragraph."""
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=600)
+    page.insert_text((40, 60), "04 / CASE STUDY", fontsize=8)
+    page.insert_text((40, 100), "Big Title", fontsize=36)
+    page.insert_text((60, 200), "Indented first line of a paragraph", fontsize=10)
+    page.insert_text((40, 212), "second line of the same paragraph.", fontsize=10)
+    path = tmp_path / "layered.pdf"
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+class TestLineRefinement:
+    def test_mixed_size_block_split_and_indent_recorded(self, layered_pdf):
+        blocks, _, _ = SimpleStrategy().extract(layered_pdf, make_config())
+        texts = {b.text: b for b in blocks}
+        assert "04 / CASE STUDY" in texts and "Big Title" in texts
+        assert texts["Big Title"].font_size > 30 > texts["04 / CASE STUDY"].font_size
+        para = next(b for b in blocks if b.text.startswith("Indented"))
+        assert para.first_line_x0 == pytest.approx(60, abs=1)
+        assert para.x0 == pytest.approx(40, abs=1)
+
+    def test_refinement_ignores_mocks(self):
+        blocks = [tb("x")]
+        assert SimpleStrategy._refine_blocks_from_lines(_FakeExtractor([], None), blocks) is blocks
+
+
+class TestParagraphBreaks:
+    def _blocks(self, first_x0):
+        prev = tb("End of a paragraph.", y0=0, y1=40, x0=84, size=42)
+        curr = tb("Next paragraph starts here", y0=40, y1=80, x0=84, size=42)
+        curr.first_line_x0 = first_x0
+        return prev, curr
+
+    def test_indented_first_line_starts_new_paragraph(self):
+        prev, curr = self._blocks(first_x0=129)
+        assert not SimpleStrategy()._is_continuation(prev, curr, prev.text, curr.text)
+
+    def test_flush_first_line_still_merges_tight_blocks(self):
+        prev, curr = self._blocks(first_x0=84)
+        assert SimpleStrategy()._is_continuation(prev, curr, prev.text, curr.text)
+
+    def test_indent_ignored_mid_sentence(self):
+        prev, curr = self._blocks(first_x0=129)
+        assert SimpleStrategy()._is_continuation(prev, curr, "a sentence that goes", "on and on")
+
+
+class TestImageTranscoding:
+    @staticmethod
+    def _doc_with_image(alpha):
+        doc = fitz.open()
+        page = doc.new_page(width=200, height=200)
+        pix = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), alpha)
+        pix.clear_with(200)
+        xref = page.insert_image(fitz.Rect(10, 10, 110, 110), pixmap=pix)
+        return doc, xref
+
+    def test_opaque_image_becomes_jpeg(self):
+        doc, xref = self._doc_with_image(alpha=False)
+        data, ext = SimpleStrategy._transcode(doc, xref, b"")
+        assert ext == "jpeg" and data[:2] == b"\xff\xd8"
+
+    def test_image_with_alpha_becomes_png(self):
+        doc, xref = self._doc_with_image(alpha=True)
+        data, ext = SimpleStrategy._transcode(doc, xref, b"")
+        assert ext == "png" and data[:4] == b"\x89PNG"
+
+    def test_undecodable_image_returns_none(self):
+        assert SimpleStrategy._transcode(fitz.open(), 0, b"not an image") is None
+
+    def test_unsupported_format_is_transcoded_not_dropped(self, tmp_path, monkeypatch):
+        import conversion.strategies.simple_strategy as mod
+        doc, _ = self._doc_with_image(alpha=False)
+        path = tmp_path / "img.pdf"
+        doc.save(str(path))
+        monkeypatch.setattr(mod, "SUPPORTED_IMAGE_FORMATS", frozenset({"gif"}))
+        images = SimpleStrategy()._extract_images(path)
+        assert len(images) == 1 and images[0].format == "jpeg"
+
+    def test_space_before_punctuation_removed(self):
+        strategy = SimpleStrategy()
+        assert strategy.tidy_text("do Livro Amarelo , o plano ( sic ) .") == "do Livro Amarelo, o plano ( sic)."
+        assert strategy.tidy_text("Attendez ; voilà !") == "Attendez ; voilà !"
+
+
+class TestFrontMatterImages:
+    def _chapter(self, title, page):
+        from conversion.models import Chapter
+        ch = Chapter(title=title, level=1, content="", footnotes=[])
+        ch.content_blocks = [sb(title, "h1", page=page)]
+        return ch
+
+    @staticmethod
+    def _img(page, idx):
+        from conversion.models import ImageResource
+        return ImageResource(id=f"img-{idx}", filename=f"image{idx:03d}.jpg", data=b"x", format="jpeg",
+                             width=10, height=10, page_num=page, bbox=(0, 0, 10, 10))
+
+    def test_cover_gets_its_own_section_and_indices_shift(self):
+        chapters = [self._chapter("Intro", 2), self._chapter("Two", 5)]
+        images = [self._img(1, 1), self._img(5, 2)]
+        rendered = SimpleStrategy()._render_chapters_with_images(chapters, images, make_config())
+        assert [c.title for c in rendered] == ["Capa", "Intro", "Two"]
+        assert "image001.jpg" in rendered[0].content and "image001.jpg" not in rendered[1].content
+        assert images[0].chapter_index == 1 and images[1].chapter_index == 3
+
+    def test_no_front_section_when_first_chapter_starts_on_image_page(self):
+        chapters = [self._chapter("Intro", 1)]
+        rendered = SimpleStrategy()._render_chapters_with_images(chapters, [self._img(1, 1)], make_config())
+        assert [c.title for c in rendered] == ["Intro"]
+
+
+class TestKickerHeadings:
+    def test_label_above_title_folds_into_title(self):
+        blocks = [
+            sb("01 / ESTUDO DE CASO", "h3", y0=154, y1=180, size=22),
+            sb("Abundance Agenda", "h1", y0=183, y1=290, size=115),
+            sb("Texto", "body", y0=1200, y1=1240, size=42),
+        ]
+        merged = StructureBuilder()._merge_headers(blocks)
+        assert [(b.role, b.original_block.text) for b in merged][:1] == [("h1", "01 / ESTUDO DE CASO — Abundance Agenda")]
+
+    def test_label_identical_to_title_is_dropped(self):
+        blocks = [sb("CONCLUSÃO", "h3", y0=154, y1=180, size=22), sb("Conclusão", "h1", y0=183, y1=290, size=155)]
+        merged = StructureBuilder()._merge_headers(blocks)
+        assert [b.original_block.text for b in merged] == ["Conclusão"]
+
+    def test_distant_subheading_before_heading_not_folded(self):
+        blocks = [sb("Notas", "h3", page=1, y0=100, y1=110), sb("Capítulo 2", "h1", page=2, y0=50, y1=90, size=30)]
+        merged = StructureBuilder()._merge_headers(blocks)
+        assert [b.original_block.text for b in merged] == ["Notas", "Capítulo 2"]
+
+
+def test_same_size_heading_before_higher_level_not_folded():
+    blocks = [sb("Section", "h2", y0=0, y1=10, size=12), sb("Chapter Two", "h1", y0=12, y1=22, size=12)]
+    merged = StructureBuilder()._merge_headers(blocks)
+    assert [b.original_block.text for b in merged] == ["Section", "Chapter Two"]

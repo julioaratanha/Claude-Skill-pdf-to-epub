@@ -755,3 +755,11 @@ full-page and vector-cluster rasterization on a synthetic PDF, drop-cap repair
 margin-only noise filtering, endnote opt-out and proximity-based heading merge.
 Full suite: 274 passed. Gap: no fixture PDF with outlined text/drop caps is
 committed (the motivating document is not redistributable).
+
+Second round (2026-12): +16 tests — mixed-size block splitting and first-line
+indent capture on a synthetic PDF, indent-based paragraph breaks (incl. the
+mid-sentence guard), image transcoding (opaque → JPEG, alpha → PNG, undecodable,
+unsupported format end-to-end), space-before-punctuation cleanup, front-matter
+cover section with chapter index shift, kicker-heading folding and its negative
+cases (distant, same font size). Full suite: 290 passed. Not run: EPUBCheck
+(not installable in the sandbox).

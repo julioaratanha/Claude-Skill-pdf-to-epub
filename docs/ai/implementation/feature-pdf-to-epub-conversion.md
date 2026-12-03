@@ -541,6 +541,23 @@ on the source document gave 98% while the validator reported ~74%.
 
 Tests: `tests/conversion/test_layout_cleanup.py`.
 
+### Second round (2026-12): mobile-format dossier
+
+A 1080×1920 "mobile" dossier (JPEG 2000 photos, kicker labels above chapter titles,
+paragraphs separated only by a first-line indent) exposed:
+
+| Problem | Fix | Where |
+|---------|-----|-------|
+| 18 of 20 photos dropped (`jpx` unsupported) | non-EPUB formats transcoded via `fitz.Pixmap`: opaque → JPEG, alpha (incl. SMask) → PNG | `SimpleStrategy._transcode` |
+| Label + title in one PyMuPDF block; short titles inherited the label's 22pt size and lost heading status | blocks whose lines jump ≥1.5× in size are split into runs | `SimpleStrategy._refine_blocks_from_lines` |
+| Kicker label ("01 / ESTUDO DE CASO") ended the previous chapter | a short heading ≥1.5× smaller, directly above a higher-level heading on the same page, is folded into it (`kicker — title`; dropped when identical) | `StructureBuilder._is_kicker` |
+| Whole chapters rendered as one paragraph (block `x0` hides the first-line indent) | `TextBlock.first_line_x0` recorded; an indented first line after a sentence end starts a new paragraph | `_refine_blocks_from_lines`, `_is_continuation` |
+| Cover rendered under the first chapter's `<h1>` | images on pages before the first chapter get their own leading section ("Capa"/"Cover"…); chapter file indices shift by one | `SimpleStrategy._split_front_images` |
+| "Abundance , obra" (space between styled span and punctuation) | removed before `, . )` only (French spacing before `; : ! ?` preserved) | `SimpleStrategy.tidy_text` |
+
+Regression check on the first document: same 21 chapters; one wrongly merged
+paragraph pair split correctly; longest paragraph 2078 → 308 words.
+
 ## Future Enhancements
 
 ### Enhancement 1: AcademicStrategy
