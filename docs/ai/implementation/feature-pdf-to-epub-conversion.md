@@ -558,6 +558,33 @@ paragraphs separated only by a first-line indent) exposed:
 Regression check on the first document: same 21 chapters; one wrongly merged
 paragraph pair split correctly; longest paragraph 2078 → 308 words.
 
+### Third round (2026-12): rule-delimited table and soft hyphens
+
+A dossier from the same template added a table set as loose text frames between
+two horizontal rules (each rule drawn as one segment per column), plus
+InDesign soft hyphens (U+00AD) at line ends.
+
+```mermaid
+flowchart LR
+    A[get_drawings] --> B[horizontal segments]
+    B --> C[contiguous chains ≥2 segments]
+    C --> D[top/bottom pair with same column bounds]
+    D --> E[rows = text groups of column 1]
+    D --> F[header = small lines above top rule]
+    F --> G[caption = larger lines above header]
+    E & F & G --> H[TextBlock.table → HTML table]
+```
+
+| Problem | Fix | Where |
+|---------|-----|-------|
+| Table flattened into loose paragraphs; its title became a chapter | detector builds caption/header/rows; covered blocks replaced by one table block, rendered as `<table>` with inline styles (stylesheet is FROZEN) | `detectors/ruled_table_detector.py`, `SimpleStrategy._insert_ruled_tables`, `_render_table_html` |
+| "revolu cionária": canonicalizer drops U+00AD but keeps the line-break space | blocks containing soft hyphens rebuilt from lines with `join_lines`; a trailing one becomes "-" for paragraph-level dehyphenation | `SimpleStrategy._lines_to_text`, `join_lines` |
+
+Single-segment rules (page headers/footers) never form a table; a candidate
+needs ≥2 rows and mostly non-empty cells. Regression: the two earlier documents
+produce no tables and unchanged output (apart from punctuation spacing).
+Known residue: "57ª" → "57a" (NFKC in the FROZEN canonicalizer).
+
 ## Future Enhancements
 
 ### Enhancement 1: AcademicStrategy

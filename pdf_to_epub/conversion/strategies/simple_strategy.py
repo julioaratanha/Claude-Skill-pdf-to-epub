@@ -25,6 +25,7 @@ from conversion.detectors.font_analyzer import FontAnalyzer
 from conversion.detectors.structure_classifier import StructureClassifier
 from conversion.detectors.structure_builder import StructureBuilder
 from conversion.detectors.footnote_detector import FootnoteDetector
+from conversion.detectors.ruled_table_detector import RuledTableDetector, SOFT_HYPHEN, join_lines, span_join
 from conversion.detectors.endnote_formatter import EndnoteFormatter
 
 
@@ -61,6 +62,7 @@ class SimpleStrategy(BaseStrategy):
             self._keep_margin_noise_only(extractor)
             blocks = extractor.get_structural_blocks()
             blocks = self._refine_blocks_from_lines(extractor, blocks)
+            blocks = self._insert_ruled_tables(extractor, blocks)
 
         # Step 2: Extract images from PDF
         images = self._extract_images(pdf_path)
@@ -199,23 +201,23 @@ class SimpleStrategy(BaseStrategy):
                         runs.append([line])
                     prev_size = size
                 if len(runs) < 2:
+                    if any(SOFT_HYPHEN in sp.get("text", "") for ln in text_lines for sp in ln["spans"]):
+                        rebuilt = SimpleStrategy._lines_to_text(text_lines, patterns)
+                        if rebuilt:
+                            blocks[target].text = rebuilt  # glue words split by a soft hyphen
                     continue
 
                 pieces: List[TextBlock] = []
                 for run in runs:
                     fonts: Counter = Counter()
                     flags: Counter = Counter()
-                    text = ""
                     for line in run:
                         for sp in line["spans"]:
                             if not sp["text"].strip():
                                 continue
-                            text += sp["text"] + " "
                             fonts[(sp["font"], sp["size"])] += len(sp["text"])
                             flags[sp["flags"]] += len(sp["text"])
-                    for pattern in patterns:
-                        text = pattern.sub("", text)
-                    text = " ".join(canonicalize(text).split())
+                    text = SimpleStrategy._lines_to_text(run, patterns)
                     if not text:
                         continue
                     (font, size), flag = fonts.most_common(1)[0][0], flags.most_common(1)[0][0]
@@ -234,6 +236,52 @@ class SimpleStrategy(BaseStrategy):
         out: List[TextBlock] = []
         for i, block in enumerate(blocks):
             out.extend(replacements.get(i, [block]))
+        return out
+
+    @staticmethod
+    def _lines_to_text(lines: List[dict], patterns) -> str:
+        """Text of PyMuPDF lines: spans joined by layout gaps, soft hyphens glued,
+        noise patterns removed, canonicalized and whitespace-collapsed."""
+        text = join_lines([span_join(ln.get("spans", [])) for ln in lines])
+        for pattern in patterns:
+            text = pattern.sub("", text)
+        return " ".join(canonicalize(text).split())
+
+    @staticmethod
+    def _insert_ruled_tables(extractor, blocks: List[TextBlock]) -> List[TextBlock]:
+        """
+        Replace the loose text frames of rule-delimited tables with one block
+        carrying the table structure (rendered as an HTML <table>).
+        """
+        doc = getattr(extractor, "doc", None)
+        if not isinstance(doc, fitz.Document) or not blocks:
+            return blocks
+        weights: Counter = Counter()
+        for b in blocks:
+            weights[(b.font_name, b.font_size, b.flags)] += len(b.text)
+        body_font, body_size, body_flags = weights.most_common(1)[0][0]
+
+        detector = RuledTableDetector()
+        out = list(blocks)
+        for page_num, page in enumerate(doc, start=1):
+            for table in detector.detect(page):
+                x0, y0, x1, y1 = table.bbox
+
+                def inside(b: TextBlock) -> bool:
+                    cx, cy = (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2
+                    return b.page == page_num and x0 - 2 <= cx <= x1 + 2 and y0 - 2 <= cy <= y1 + 2
+
+                positions = [i for i, b in enumerate(out) if inside(b)]
+                if not positions:
+                    continue
+                table_block = TextBlock(
+                    text=table.plain_text(), page=page_num, x0=x0, y0=y0, x1=x1, y1=y1,
+                    font_name=body_font, font_size=body_size, flags=body_flags,
+                    table=table.as_dict(),
+                )
+                first = positions[0]
+                out = [b for i, b in enumerate(out) if i not in set(positions)]
+                out.insert(first, table_block)
         return out
 
     def _render_vector_regions(
@@ -977,6 +1025,13 @@ class SimpleStrategy(BaseStrategy):
             if not text:
                 continue
 
+            table = getattr(payload.original_block, "table", None)
+            if isinstance(table, dict):
+                flush_paragraph()
+                html_parts.append(self._render_table_html(table))
+                prev_text_block = payload.original_block
+                continue
+
             if payload.role.startswith("h") and skip_heading_title and text == skip_heading_title:
                 continue
 
@@ -998,6 +1053,25 @@ class SimpleStrategy(BaseStrategy):
 
         flush_paragraph()
         return "\n".join(html_parts)
+
+    def _render_table_html(self, table: Dict) -> str:
+        """Render a detected table; inline styles because the stylesheet is fixed."""
+        def cell(text: str) -> str:
+            return self._escape_html(self.tidy_text(text or ""))
+
+        cell_style = 'style="border-top:1px solid #999;padding:0.3em;vertical-align:top;text-align:left"'
+        parts = ['<table class="ruled-table" style="border-collapse:collapse;width:100%;font-size:0.9em">']
+        if table.get("caption"):
+            parts.append(f'  <caption style="font-weight:bold;text-align:left;padding:0.3em 0">{cell(table["caption"])}</caption>')
+        header = table.get("header") or []
+        if any(header):
+            parts.append("  <thead><tr>" + "".join(f"<th {cell_style}>{cell(h)}</th>" for h in header) + "</tr></thead>")
+        parts.append("  <tbody>")
+        for row in table.get("rows", []):
+            tds = [f'<th scope="row" {cell_style}>{cell(row[0])}</th>'] + [f"<td {cell_style}>{cell(c)}</td>" for c in row[1:]]
+            parts.append("    <tr>" + "".join(tds) + "</tr>")
+        parts.append("  </tbody>\n</table>")
+        return "\n".join(parts)
 
     def _render_image_html(self, image: ImageResource) -> str:
         anchor_id = getattr(image, "anchor_id", image.id)

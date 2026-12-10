@@ -763,3 +763,11 @@ unsupported format end-to-end), space-before-punctuation cleanup, front-matter
 cover section with chapter index shift, kicker-heading folding and its negative
 cases (distant, same font size). Full suite: 290 passed. Not run: EPUBCheck
 (not installable in the sandbox).
+
+Third round (2026-12): `tests/conversion/test_ruled_tables.py` — 12 tests:
+line/span joining helpers (soft hyphen glue, trailing soft hyphen, layout-gap
+spacing), detector on a synthetic ruled table (caption, header, multi-line
+cells), negative cases (single-segment rules, single row), end-to-end
+extraction → `<table>` placed between surrounding paragraphs, HTML escaping,
+soft-hyphen block rebuild (skipped if no TrueType font is installed: base-14
+fonts encode U+00AD as "-"). Full suite: 302 passed.

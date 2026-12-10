@@ -16,6 +16,7 @@ class TextBlock:
     font_size: float
     flags: int # bold/italic flags from fitz
     first_line_x0: Optional[float] = None  # left edge of the first line (paragraph indent)
+    table: Optional[Dict] = None  # {caption, header, rows} when the block stands for a table
 
 @dataclass
 class SemanticBlock:
