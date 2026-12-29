@@ -8,6 +8,7 @@ from dataclasses import asdict
 
 from .strategies import SimpleStrategy
 from .models import (
+    LANGUAGE_CODE,
     ConversionConfig,
     ConversionResult,
     ConversionLog,
@@ -233,7 +234,7 @@ class Converter:
             )
         
         # Validate language code (basic check)
-        if len(config.metadata.language) != 2:
+        if not LANGUAGE_CODE.fullmatch(config.metadata.language):
             raise ValueError(
                 f"metadata.language must be 2-letter ISO 639-1 code, "
                 f"got '{config.metadata.language}'"

@@ -230,7 +230,7 @@ class ConversionReporter:
         for idx, ch in enumerate(rendered):
             if idx == endnotes_index:
                 continue
-            html = getattr(ch, "content", "") or ""
+            html = (getattr(ch, "title_html", None) or "") + (getattr(ch, "content", "") or "")
             for m in href_re.finditer(html):
                 num = int(m.group(1))
                 if num in note_ids:
@@ -297,7 +297,8 @@ class ConversionReporter:
         passed = (
             stats.completeness_score >= 95.0 and
             stats.order_score >= 80.0 and
-            stats.epub_images >= stats.pdf_images  # All images transferred
+            stats.epub_images >= stats.pdf_images and  # All images transferred
+            stats.epub_endnote_links_missing == 0  # Every note is reachable
         )
         lines.append(f"STATUS: {'[PASS]' if passed else '[NEEDS REVIEW]'}")
         lines.append("=" * 60)

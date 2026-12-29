@@ -3,6 +3,8 @@ import re
 from collections import Counter
 from typing import List
 from .models import SemanticBlock
+from .paragraph_merger import is_continuation
+from core.text_lines import SUPERSCRIPT_RUN, int_to_superscript, join_text, superscript_to_int
 from core.utils import get_logger
 
 logger = get_logger(__name__)
@@ -35,7 +37,7 @@ class Chapter:
                 current_paragraph = text
             elif self._is_continuation(prev_block, block.original_block, current_paragraph, text):
                 # Continue current paragraph (join with space)
-                current_paragraph += " " + text
+                current_paragraph = join_text(current_paragraph, text)
             else:
                 # Start new paragraph
                 merged_parts.append(current_paragraph)
@@ -52,38 +54,11 @@ class Chapter:
             if sub_text:
                 merged_parts.append(sub_text)
 
-        return "\n\n".join(merged_parts)
+        return "\n\n".join(part.rstrip("\u00ad") for part in merged_parts)
 
     def _is_continuation(self, prev_block, curr_block, prev_text: str, curr_text: str) -> bool:
         """Check if curr_text is a continuation of prev_text (same paragraph)."""
-        if not prev_text or not curr_text:
-            return False
-
-        prev_ends_sentence = prev_text.rstrip()[-1] in '.!?:;'
-        curr_starts_lower = curr_text[0].islower()
-        prev_ends_hyphen = prev_text.rstrip().endswith('-')
-
-        if prev_ends_hyphen:
-            return True
-
-        if not prev_ends_sentence and curr_starts_lower:
-            return True
-
-        if not prev_block or not curr_block:
-            return False
-
-        gap = max(0.0, curr_block.y0 - prev_block.y1)
-        font_size = max(prev_block.font_size, curr_block.font_size, 1.0)
-        line_height = font_size * 1.25
-        indent_delta = curr_block.x0 - prev_block.x0
-        indent_threshold = font_size * 1.2
-
-        if gap > line_height * 1.5:
-            return False
-        if indent_delta > indent_threshold * 1.5 and gap >= line_height * 0.6:
-            return False
-
-        return gap <= line_height * 0.75 and abs(indent_delta) <= indent_threshold
+        return is_continuation(prev_block, curr_block, prev_text, curr_text)
 
 class StructureBuilder:
     """
@@ -110,17 +85,31 @@ class StructureBuilder:
                 endnote_blocks = self._merge_endnotes(endnotes_section)
             else:
                 # Fallback to legacy behavior (only explicitly-classified endnote blocks).
+                note_starts = [b for b in blocks if b.role == "endnote"]
+                footnote_pages = self._find_footnote_pages(blocks, note_starts)
+                current_note = None
                 for block in blocks:
                     if block.role == "endnote":
+                        current_note = block
                         endnote_blocks.append(block)
+                    elif (
+                        block.original_block.page in footnote_pages
+                        and self._continues_footnote(current_note, block)
+                    ):
+                        note = current_note.original_block
+                        note.text = join_text(note.text, block.original_block.text)
+                        note.y1 = block.original_block.y1
                     else:
+                        current_note = None
                         main_blocks.append(block)
+                self._number_page_footnotes(main_blocks, endnote_blocks)
 
         if endnote_blocks:
             logger.info(f"Prepared {len(endnote_blocks)} endnotes for Endnotes chapter")
 
         # 1. Preprocessing: Merge consecutive headers of same level
         merged_blocks = self._merge_headers(main_blocks)
+        self._demote_subordinate_headers(merged_blocks)
 
         root_chapters = []
         current_stack = []  # Stack of active chapters [H1, H2, ...]
@@ -213,8 +202,10 @@ class StructureBuilder:
 
         max_page = max(b.original_block.page for b in blocks)
         starts_by_page: Counter[int] = Counter()
-        for b in blocks:
-            if b.role == "endnote" or b.endnote_num is not None:
+        note_starts = [b for b in blocks if b.role == "endnote" or b.endnote_num is not None]
+        footnote_pages = self._find_footnote_pages(blocks, note_starts)
+        for b in note_starts:
+            if b.original_block.page not in footnote_pages:
                 starts_by_page[b.original_block.page] += 1
 
         if not starts_by_page:
@@ -257,6 +248,79 @@ class StructureBuilder:
             f"({total_starts} note starts across {len(pages_with_starts)} pages)"
         )
         return pages
+
+    def _find_footnote_pages(self, blocks: List[SemanticBlock], note_starts: List[SemanticBlock]) -> set[int]:
+        """
+        Pages that are mostly running text in a larger size than their notes:
+        those notes are page footnotes, not an endnotes section.
+        """
+        note_sizes = {b.original_block.page: b.original_block.font_size for b in note_starts}
+        total: Counter[int] = Counter()
+        larger: Counter[int] = Counter()
+        for b in blocks:
+            page = b.original_block.page
+            if page not in note_sizes:
+                continue
+            length = len(b.original_block.text)
+            total[page] += length
+            if b.original_block.font_size > note_sizes[page] + 0.5:
+                larger[page] += length
+        return {page for page in total if larger[page] > total[page] * 0.5}
+
+    def _continues_footnote(self, note: SemanticBlock | None, block: SemanticBlock) -> bool:
+        """Wrapped lines of a page footnote may come as a separate block below it."""
+        if note is None:
+            return False
+        a, b = note.original_block, block.original_block
+        return (
+            a.page == b.page
+            and abs(a.font_size - b.font_size) <= 0.3
+            and b.x0 >= a.x0 - 1.0
+            and -a.font_size <= b.y0 - a.y1 <= a.font_size
+        )
+
+    def _number_page_footnotes(self, main_blocks: List[SemanticBlock], notes: List[SemanticBlock]) -> None:
+        """
+        Give footnotes unique numbers when the numbering restarts on each page or
+        chapter, updating the superscript references on the same page.
+        """
+        numbers = [note.endnote_num for note in notes]
+        if len(set(numbers)) == len(numbers):
+            return
+
+        renumbered = {}
+        for new_num, note in enumerate(notes, start=1):
+            block = note.original_block
+            renumbered.setdefault((block.page, note.endnote_num), new_num)
+            block.text = f"{new_num}  {self._strip_endnote_marker(block.text, note.endnote_num)}"
+            note.endnote_num = new_num
+
+        for sb in main_blocks:
+            block = sb.original_block
+
+            def replace(match, page=block.page):
+                new_num = renumbered.get((page, superscript_to_int(match.group())))
+                return int_to_superscript(new_num) if new_num else match.group()
+
+            block.text = SUPERSCRIPT_RUN.sub(replace, block.text)
+
+    def _demote_subordinate_headers(self, blocks: List[SemanticBlock]) -> None:
+        """
+        A heading right below a larger one (author, subtitle) belongs to it
+        instead of opening a chapter of its own.
+        """
+        lead: SemanticBlock | None = None
+        for block in blocks:
+            if not (block.role.startswith("h") and block.role[1:].isdigit()):
+                lead = None
+            elif lead is None:
+                lead = block
+            elif (
+                block.role == lead.role
+                and block.original_block.page == lead.original_block.page
+                and block.original_block.font_size < lead.original_block.font_size - 0.5
+            ):
+                block.role = f"h{min(6, int(lead.role[1:]) + 1)}"
 
     def _merge_endnotes(self, blocks: List[SemanticBlock]) -> List[SemanticBlock]:
         """
@@ -351,6 +415,18 @@ class StructureBuilder:
         tolerance = max(24.0, font_size * 4.0)
         return (block.original_block.x0 - min_x0) <= tolerance
 
+    def _is_same_header(self, header: SemanticBlock, block: SemanticBlock) -> bool:
+        """
+        Lines of one heading share the role, unless set in clearly different sizes
+        (title and author) or already closed by a note marker ("Jane Doe¹").
+        """
+        a, b = header.original_block, block.original_block
+        if header.role != block.role:
+            return False
+        if abs(a.font_size - b.font_size) > max(a.font_size, b.font_size) * 0.15:
+            return False
+        return not re.search(f"{SUPERSCRIPT_RUN.pattern}$", a.text.rstrip())
+
     def _merge_headers(self, blocks: List[SemanticBlock]) -> List[SemanticBlock]:
         if not blocks:
             return []
@@ -362,11 +438,13 @@ class StructureBuilder:
             is_header = block.role.startswith("h") and block.role[1:].isdigit()
             
             if is_header:
-                if current_header and current_header.role == block.role:
+                if current_header and self._is_same_header(current_header, block):
                     # Merge logic: Append text to previous header block
                     # We modify the original_block text for simplicity, or create a new wrapper
                     # Here we destructively update the current_header's text representation
-                    current_header.original_block.text += " " + block.original_block.text
+                    current_header.original_block.text = join_text(
+                        current_header.original_block.text, block.original_block.text
+                    )
                     # We skip appending this block to 'merged' list efficiently
                     continue
                 else:

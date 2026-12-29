@@ -15,6 +15,8 @@ class TextBlock:
     font_name: str
     font_size: float
     flags: int # bold/italic flags from fitz
+    # True: opens a paragraph; False: continues the previous one; None: unknown
+    paragraph_start: Optional[bool] = None
 
 @dataclass
 class SemanticBlock:

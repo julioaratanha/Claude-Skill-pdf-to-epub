@@ -349,7 +349,7 @@ class BookMetadata:
 |-----------|------|---------|-------------|
 | `title` | str or None | `None` | Book title. None = extract from PDF metadata. |
 | `author` | str or None | `None` | Author name. None = extract from PDF. |
-| `language` | str | `"en"` | ISO 639-1 language code |
+| `language` | str | `"en"` | ISO 639-1 language code, optionally with a region (`"pt-BR"`) |
 | `publisher` | str or None | `None` | Publisher name |
 | `isbn` | str or None | `None` | ISBN number |
 | `description` | str or None | `None` | Book description |

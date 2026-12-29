@@ -2,9 +2,11 @@
 # See ~/.claude/skills/pdf-to-epub/reference/code-adaptation.md
 """Detects footnote references in text blocks and converts them to hyperlinks."""
 
-from typing import List, Optional
+from typing import Iterable, List, Optional, Set
 from dataclasses import dataclass
 import re
+
+from core.text_lines import SUPERSCRIPT_RUN, superscript_to_int
 
 from .models import SemanticBlock
 
@@ -42,6 +44,8 @@ class FootnoteDetector:
         'period': re.compile(r'(?<=\w)\.(\d{1,2})(?=\s|$|[,;:!?])'),
         # Superscript-like patterns (number at end of word without space)
         'superscript': re.compile(r'(?<=[a-zA-Z])(\d{1,2})(?=\s|$|[.,;:!?])'),
+        # word¹² - superscripts found by the PDF extractor
+        'superscript_marker': re.compile(f'({SUPERSCRIPT_RUN.pattern})'),
         # sentence. 12   Next OR ...) 12 (end-of-paragraph)
         # Important: do not match across newlines (list items often start on a new line).
         'spaced': re.compile(
@@ -64,14 +68,18 @@ class FootnoteDetector:
         "keyword": 1,
     }
 
-    def __init__(self, patterns: Optional[List[str]] = None):
+    def __init__(self, patterns: Optional[List[str]] = None, valid_numbers: Optional[Iterable[int]] = None):
         """
         Initialize detector with pattern selection.
 
         Args:
             patterns: List of pattern types to use ('bracket', 'paren', 'period', 'superscript', 'spaced', 'spaced_closer')
                      If None, uses a conservative default set.
+            valid_numbers: Numbers of the existing notes. Other numbers are ignored,
+                     so no link points to a missing note. If None, accepts any number.
         """
+        self.valid_numbers = None if valid_numbers is None else set(valid_numbers)
+        self.linked_numbers: Set[int] = set()  # Notes already linked by this detector
         self.active_patterns = patterns or ['bracket', 'paren', 'spaced', 'spaced_closer', 'keyword']
 
     def process(self, blocks: List[SemanticBlock]) -> List[SemanticBlock]:
@@ -117,8 +125,12 @@ class FootnoteDetector:
 
             for match in pattern.finditer(text):
                 num_str = match.group(1)
-                num = int(num_str)
-                if 1 <= num <= 99:  # Reasonable range
+                num = superscript_to_int(num_str)
+                if self.valid_numbers is not None:
+                    accepted = num in self.valid_numbers
+                else:
+                    accepted = 1 <= num <= 99  # Reasonable range
+                if accepted:
                     span_group = self._SPAN_GROUP.get(pattern_type, 0)
                     if span_group == 0:
                         start_pos, end_pos = match.start(), match.end()
@@ -161,16 +173,23 @@ class FootnoteDetector:
         if not refs:
             return text
 
-        # Process in reverse order to preserve positions
-        result = text
-        for ref in reversed(refs):
-            link = (
+        parts = []
+        position = 0
+        for ref in refs:
+            if ref.start_pos < position:  # Overlaps the previous reference
+                continue
+            # The first reference to each note is the target of its back-link
+            anchor = "" if ref.number in self.linked_numbers else f' id="ref{ref.number}"'
+            self.linked_numbers.add(ref.number)
+            parts.append(text[position:ref.start_pos])
+            parts.append(
                 f'<a href="{endnotes_file}#note{ref.number}" '
-                f'class="footnote-ref"><sup>{ref.number}</sup></a>'
+                f'class="footnote-ref"{anchor}><sup>{ref.number}</sup></a>'
             )
-            result = result[:ref.start_pos] + link + result[ref.end_pos:]
+            position = ref.end_pos
+        parts.append(text[position:])
 
-        return result
+        return "".join(parts)
 
     def detect_reference_style(self, text: str) -> Optional[str]:
         """

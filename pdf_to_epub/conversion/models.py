@@ -1,9 +1,14 @@
 """Data models for PDF to EPUB conversion."""
 
+import re
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
+
+
+# ISO 639-1 code with optional region/script subtags: "pt", "pt-BR", "zh-Hant"
+LANGUAGE_CODE = re.compile(r"[A-Za-z]{2}(-[A-Za-z0-9]{2,8})*")
 
 
 @dataclass
@@ -35,6 +40,11 @@ class MultiColumnConfig:
 class HeadingConfig:
     """Heading detection configuration."""
     font_size_threshold: float = 1.2
+    max_heading_levels: int = 3
+
+    def __post_init__(self):
+        if not 1 <= self.max_heading_levels <= 6:
+            raise ValueError(f"max_heading_levels must be 1-6, got {self.max_heading_levels}")
 
 
 @dataclass
@@ -63,7 +73,7 @@ class BookMetadata:
     Attributes:
         title: Book title
         author: Book author
-        language: ISO 639-1 language code (e.g., "en", "ru")
+        language: ISO 639-1 language code, optionally with a region (e.g., "en", "pt-BR")
         publisher: Publisher name (optional)
         isbn: ISBN identifier (optional)
         description: Book description (optional)
@@ -82,7 +92,7 @@ class BookMetadata:
             raise ValueError("Title cannot be empty string")
         if self.author is not None and not self.author.strip():
             raise ValueError("Author cannot be empty string")
-        if len(self.language) != 2:
+        if not LANGUAGE_CODE.fullmatch(self.language):
             raise ValueError(f"Language must be 2-letter ISO 639-1 code, got '{self.language}'")
     
     def to_dict(self) -> Dict[str, Any]:
@@ -173,11 +183,13 @@ class Chapter:
         level: Heading level (1-3 for H1/H2/H3)
         content: HTML content of the chapter
         footnotes: List of footnotes in this chapter
+        title_html: Title markup for the chapter heading (default: escaped title)
     """
     title: str
     level: int
     content: str
     footnotes: List[Footnote] = field(default_factory=list)
+    title_html: Optional[str] = None  # Title with note links; None = plain title
     
     def __post_init__(self):
         """Validate chapter fields."""
@@ -356,6 +368,7 @@ class ConversionConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'ConversionConfig':
         """Create from dictionary."""
+        data = {key: value for key, value in data.items() if key != 'description'}  # Free-text note
         # Convert nested dataclasses
         data['page_ranges'] = PageRanges(**data['page_ranges'])
         data['exclude_regions'] = ExcludeRegions(**data['exclude_regions'])

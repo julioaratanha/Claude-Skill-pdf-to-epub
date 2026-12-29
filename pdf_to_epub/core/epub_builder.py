@@ -21,7 +21,8 @@ class EPUBBuilder:
     - mimetype file (uncompressed)
     - META-INF/container.xml
     - OEBPS/content.opf (metadata, manifest, spine)
-    - OEBPS/toc.ncx (navigation)
+    - OEBPS/nav.xhtml (EPUB3 navigation)
+    - OEBPS/toc.ncx (EPUB2 navigation, same identifier as content.opf)
     - OEBPS/chapterN.xhtml files
     - OEBPS/images/ folder
     - OEBPS/stylesheet.css
@@ -38,6 +39,9 @@ class EPUBBuilder:
         Returns:
             Path to created EPUB file
         """
+        book_id = str(uuid.uuid4())
+        language = content.metadata.language
+
         # Create temporary directory for EPUB structure
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
@@ -55,16 +59,17 @@ class EPUBBuilder:
             self._save_images(temp_path, content.images)
             
             # Step 5: Write chapter XHTML files (with embedded images)
-            self._write_chapters(temp_path, content.chapters, content.images)
+            self._write_chapters(temp_path, content.chapters, content.images, language)
             
             # Step 6: Write stylesheet
             self._write_stylesheet(temp_path)
             
             # Step 7: Write content.opf (metadata, manifest, spine)
-            self._write_content_opf(temp_path, content)
+            self._write_content_opf(temp_path, content, book_id)
             
-            # Step 8: Write toc.ncx (navigation)
-            self._write_toc_ncx(temp_path, content)
+            # Step 8: Write nav.xhtml and toc.ncx (navigation)
+            self._write_nav_xhtml(temp_path, content)
+            self._write_toc_ncx(temp_path, content, book_id)
             
             # Step 9: Package as ZIP with .epub extension
             self._package_epub(temp_path, output_path)
@@ -102,7 +107,7 @@ class EPUBBuilder:
             image_path = images_dir / image.filename
             image_path.write_bytes(image.data)
     
-    def _write_chapters(self, temp_path: Path, chapters, images=None):
+    def _write_chapters(self, temp_path: Path, chapters, images=None, language: str = "en"):
         """Write chapter XHTML files with embedded images."""
         images = images or []
 
@@ -127,7 +132,7 @@ class EPUBBuilder:
             chapter_images = [img for img in images if img.page_num in chapter_pages]
 
             chapter_html = self._generate_chapter_xhtml(
-                chapter, i, endnotes_filename if endnotes_filename else None, chapter_images
+                chapter, i, endnotes_filename if endnotes_filename else None, chapter_images, language
             )
             chapter_path.write_text(chapter_html, encoding="utf-8")
 
@@ -144,13 +149,15 @@ class EPUBBuilder:
         return pages
     
     def _generate_chapter_xhtml(
-        self, chapter, chapter_num: int, endnotes_filename: str | None = None, images: list | None = None
+        self, chapter, chapter_num: int, endnotes_filename: str | None = None, images: list | None = None,
+        language: str = "en"
     ) -> str:
         """Generate XHTML content for a chapter with embedded images."""
         images = images or []
 
         # Escape HTML entities
         title = self._escape_html(chapter.title)
+        heading = getattr(chapter, 'title_html', None) or title
 
         # Check if this is the endnotes chapter
         is_endnotes = hasattr(chapter, 'is_endnotes') and chapter.is_endnotes
@@ -175,7 +182,7 @@ class EPUBBuilder:
 
         xhtml = f'''<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE html>
-<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="en">
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="{language}" xml:lang="{language}">
 <head>
   <meta charset="UTF-8"/>
   <title>{title}</title>
@@ -183,7 +190,7 @@ class EPUBBuilder:
 </head>
 <body>
   <section epub:type="{epub_type}" id="chapter{chapter_num}">
-    <h1>{title}</h1>
+    <h1>{heading}</h1>
 {images_html}
     {content}
   </section>
@@ -330,9 +337,8 @@ img {
         css_path = temp_path / "OEBPS" / "stylesheet.css"
         css_path.write_text(css, encoding="utf-8")
     
-    def _write_content_opf(self, temp_path: Path, content: StructuredContent):
+    def _write_content_opf(self, temp_path: Path, content: StructuredContent, book_id: str):
         """Write OEBPS/content.opf (package document)."""
-        book_id = str(uuid.uuid4())
         timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         
         metadata = content.metadata
@@ -340,6 +346,7 @@ img {
         # Build manifest items
         manifest_items = []
         manifest_items.append('    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>')
+        manifest_items.append('    <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>')
         manifest_items.append('    <item id="css" href="stylesheet.css" media-type="text/css"/>')
         
         # Add chapter items
@@ -390,10 +397,37 @@ img {
         opf_path = temp_path / "OEBPS" / "content.opf"
         opf_path.write_text(opf_content, encoding="utf-8")
     
-    def _write_toc_ncx(self, temp_path: Path, content: StructuredContent):
+    def _write_nav_xhtml(self, temp_path: Path, content: StructuredContent):
+        """Write OEBPS/nav.xhtml (EPUB3 navigation document)."""
+        language = content.metadata.language
+        title = self._escape_html(content.metadata.title)
+        entries = '\n'.join(
+            f'      <li><a href="chapter{i}.xhtml">{self._escape_html(chapter.title)}</a></li>'
+            for i, chapter in enumerate(content.chapters, start=1)
+        )
+
+        nav_content = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops" lang="{language}" xml:lang="{language}">
+<head>
+  <meta charset="UTF-8"/>
+  <title>{title}</title>
+</head>
+<body>
+  <nav epub:type="toc" id="toc">
+    <h1>{title}</h1>
+    <ol>
+{entries}
+    </ol>
+  </nav>
+</body>
+</html>'''
+
+        nav_path = temp_path / "OEBPS" / "nav.xhtml"
+        nav_path.write_text(nav_content, encoding="utf-8")
+
+    def _write_toc_ncx(self, temp_path: Path, content: StructuredContent, book_id: str):
         """Write OEBPS/toc.ncx (table of contents)."""
-        book_id = str(uuid.uuid4())
-        
         # Build nav points
         nav_points = []
         for i, chapter in enumerate(content.chapters, start=1):

@@ -354,7 +354,7 @@ def package_epub(temp_dir: Path, output_path: Path):
 - `page_ranges.skip` must be list of integers
 - `exclude_regions` values must be 0.0-1.0 (percentages)
 - `reading_order_strategy` must be "y_sort", "xy_cut", or "column_based"
-- `metadata.language` must be valid 2-letter ISO 639-1 code ("en", "ru", "fr", etc.)
+- `metadata.language` must be an ISO 639-1 code, optionally with a region ("en", "ru", "pt-BR", etc.)
 - `metadata.title` and `metadata.author` can be `null` (extract from PDF) or string
 
 **Validation is performed immediately in Converter.__init__() before conversion starts (fail-fast).**
@@ -538,3 +538,34 @@ export pdf_to_epub_DEBUG=1
 - Allow custom CSS in config
 - Support different themes (serif, sans-serif, night mode)
 - Responsive font sizing
+
+## Text Assembly, Notes and EPUB Validity
+
+```mermaid
+flowchart LR
+    A[PyMuPDF lines] -->|drop running headers| B[Visual lines]
+    B -->|superscripts, hyphenation, indents| C[TextBlock per paragraph]
+    C --> D[StructureClassifier]
+    D --> E[StructureBuilder: page footnotes to Endnotes]
+    E --> F[SimpleStrategy: links to existing notes]
+    F --> G[EPUBBuilder: nav.xhtml, shared identifier]
+```
+
+- **`core/text_lines.py`** joins lines and splits blocks into paragraphs. PyMuPDF groups lines by
+  vertical spacing, so first-line and hanging indents are read from the line geometry.
+  A soft hyphen always joins the word; a hard hyphen is resolved with the document's own vocabulary.
+- **`TextBlock.paragraph_start`** records what the indent says (`True`, `False` or `None` when unknown).
+  `detectors/paragraph_merger.py` uses it before the text-based rules.
+- **Note references** are detected by superscript formatting and carried as Unicode superscripts (`word⁴`).
+  When they cover at least half of the notes, the text patterns are not used, since those also match "vol. 2".
+- **Links are only created for notes that exist.** Footnotes whose numbering restarts are renumbered.
+- **Pages with footnotes** are not mistaken for an endnotes section when most of their text is larger than the notes.
+- **`core/epub_builder.py`** is a frozen file; it was changed because its output failed epubcheck
+  (no navigation document, mismatched identifiers, fixed `lang="en"`).
+
+### Known limitations
+
+- `exclude_regions`, `page_ranges` and `heading_detection.font_size_threshold` are accepted but not applied.
+- Italic and bold inside paragraphs are not preserved.
+- The completeness score compares text page by page. Footnotes moved to the Endnotes chapter lower it,
+  so a correct conversion of a footnoted document can still report `[NEEDS REVIEW]`.

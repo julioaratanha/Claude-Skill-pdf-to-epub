@@ -1,7 +1,7 @@
 """Formats endnote blocks as HTML with anchor IDs for hyperlinking."""
 
 import re
-from typing import List
+from typing import Callable, Dict, List, Union
 
 from .models import SemanticBlock
 
@@ -30,91 +30,66 @@ class EndnoteFormatter:
         Returns:
             HTML string with anchored endnotes
         """
-        html_parts = []
-
-        for block in blocks:
-            if block.role != "endnote":
-                continue
-
-            text = block.original_block.text.strip()
-            num = block.endnote_num
-
-            if num is None:
-                # Fallback: try to extract from text
-                match = ENDNOTE_PATTERN.match(text)
-                if match:
-                    num = int(match.group(1))
-                    content = match.group(2).strip()
-                else:
-                    # Cannot determine number, render without anchor
-                    html_parts.append(
-                        f'    <p class="endnote">{self._escape_html(text)}</p>'
-                    )
-                    continue
-            else:
-                # Extract content after the number
-                match = ENDNOTE_PATTERN.match(text)
-                content = match.group(2).strip() if match else text
-
-            # Generate anchored paragraph
-            html_parts.append(
-                f'    <p class="endnote" id="note{num}">'
-                f'<span class="endnote-num">{num}.</span> '
-                f'{self._escape_html(content)}'
-                f'</p>'
-            )
-
-        return '\n'.join(html_parts)
+        return self._format(blocks, lambda num: "")
 
     def format_endnotes_with_backlinks(
         self,
         blocks: List[SemanticBlock],
-        main_chapter_file: str = "chapter1.xhtml"
+        ref_files: Union[str, Dict[int, str]] = "chapter1.xhtml"
     ) -> str:
         """
         Convert endnote blocks to HTML with anchors and back-links.
 
         Args:
             blocks: List of SemanticBlocks with role='endnote'
-            main_chapter_file: Filename of main chapter for back-links
+            ref_files: Filename holding all the references, or a mapping from note
+                number to the file of its first reference (notes without one get
+                no back-link)
 
         Returns:
             HTML string with anchored endnotes and back-links
         """
+        def backlink(num: int) -> str:
+            filename = ref_files if isinstance(ref_files, str) else ref_files.get(num)
+            if not filename:
+                return ""
+            return (
+                f'<a href="{filename}#ref{num}" '
+                f'class="endnote-backlink" title="Go back"> [^]</a>'
+            )
+
+        return self._format(blocks, backlink)
+
+    def _format(self, blocks: List[SemanticBlock], backlink: Callable[[int], str]) -> str:
         html_parts = []
+        used_numbers = set()
 
         for block in blocks:
             if block.role != "endnote":
                 continue
 
-            text = block.original_block.text.strip()
+            text = block.original_block.text.strip().rstrip("\u00ad")
             num = block.endnote_num
+            match = ENDNOTE_PATTERN.match(text)
+
+            if num is None and not match:
+                # Cannot determine number, render without anchor
+                html_parts.append(f'    <p class="endnote">{self._escape_html(text)}</p>')
+                continue
 
             if num is None:
-                match = ENDNOTE_PATTERN.match(text)
-                if match:
-                    num = int(match.group(1))
-                    content = match.group(2).strip()
-                else:
-                    html_parts.append(
-                        f'    <p class="endnote">{self._escape_html(text)}</p>'
-                    )
-                    continue
-            else:
-                match = ENDNOTE_PATTERN.match(text)
-                content = match.group(2).strip() if match else text
+                num = int(match.group(1))
+            content = match.group(2).strip() if match else text
 
-            # Generate anchored paragraph with back-link
-            backlink = (
-                f'<a href="{main_chapter_file}#ref{num}" '
-                f'class="endnote-backlink" title="Go back"> [^]</a>'
-            )
-
+            # Ids must be unique: only the first note with a number is a target
+            anchor = "" if num in used_numbers else f' id="note{num}"'
+            link = "" if num in used_numbers else backlink(num)
+            used_numbers.add(num)
             html_parts.append(
-                f'    <p class="endnote" id="note{num}">'
+                f'    <p class="endnote"{anchor}>'
                 f'<span class="endnote-num">{num}.</span> '
                 f'{self._escape_html(content)}'
-                f'{backlink}'
+                f'{link}'
                 f'</p>'
             )
 

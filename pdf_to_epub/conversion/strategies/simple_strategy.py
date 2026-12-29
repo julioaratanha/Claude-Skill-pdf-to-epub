@@ -24,6 +24,8 @@ from conversion.detectors.structure_classifier import StructureClassifier
 from conversion.detectors.structure_builder import StructureBuilder
 from conversion.detectors.footnote_detector import FootnoteDetector
 from conversion.detectors.endnote_formatter import EndnoteFormatter
+from conversion.detectors.paragraph_merger import is_continuation
+from core.text_lines import join_text, strip_superscripts
 
 
 class SimpleStrategy(BaseStrategy):
@@ -327,6 +329,7 @@ class SimpleStrategy(BaseStrategy):
         # Step 2: Classify each block as heading or paragraph
         classifier = StructureClassifier()
         classified_blocks = classifier.classify(blocks)
+        self._limit_heading_levels(classified_blocks, config)
         
         # Step 3: Group into chapters
         builder = StructureBuilder()
@@ -356,6 +359,15 @@ class SimpleStrategy(BaseStrategy):
         
         return structured
 
+    def _limit_heading_levels(self, blocks, config) -> None:
+        """Clamp heading depth to heading_detection.max_heading_levels."""
+        max_level = getattr(getattr(config, "heading_detection", None), "max_heading_levels", None)
+        if not isinstance(max_level, int):
+            return
+        for block in blocks:
+            if block.role.startswith("h") and block.role[1:].isdigit():
+                block.role = f"h{min(int(block.role[1:]), max_level)}"
+
     def _render_chapters_with_images(
         self,
         chapters,
@@ -369,27 +381,39 @@ class SimpleStrategy(BaseStrategy):
 
         images_by_chapter = self._assign_images_to_chapters(chapters, images, chapter_index_map)
         endnotes_filename = self._get_endnotes_filename(chapters)
-        footnote_patterns = getattr(getattr(config, "footnote_processing", None), "patterns", None)
+        footnote_config = getattr(config, "footnote_processing", None)
+        detector = self._create_note_detector(
+            chapters, getattr(footnote_config, "patterns", None)
+        ) if endnotes_filename else None
+        ref_files: Dict[int, str] = {}  # note number -> file with its first reference
 
         rendered = []
         for idx, chapter in enumerate(chapters, start=1):
             if getattr(chapter, "is_endnotes", False):
                 formatter = EndnoteFormatter()
-                html = formatter.format_endnotes(chapter.content_blocks)
+                if getattr(footnote_config, "generate_backlinks", False) is True:
+                    html = formatter.format_endnotes_with_backlinks(chapter.content_blocks, ref_files)
+                else:
+                    html = formatter.format_endnotes(chapter.content_blocks)
                 rendered.append(Chapter(title=chapter.title, level=1, content=html, footnotes=[]))
                 continue
 
+            title_html = self._link_notes(self._escape_html(chapter.title), detector, endnotes_filename)
             chapter_html = self._render_chapter_section(
                 chapter=chapter,
                 images_by_chapter=images_by_chapter,
                 endnotes_filename=endnotes_filename,
                 image_by_index=image_by_index,
                 chapter_file_index=idx,
-                footnote_patterns=footnote_patterns
+                detector=detector
             )
+            if detector:
+                for num in detector.linked_numbers:
+                    ref_files.setdefault(num, f"chapter{idx}.xhtml")
             rendered.append(
                 Chapter(
-                    title=chapter.title,
+                    title=strip_superscripts(chapter.title) or chapter.title,
+                    title_html=title_html,
                     level=self._normalize_level(chapter.level),
                     content=chapter_html,
                     footnotes=[]
@@ -397,6 +421,33 @@ class SimpleStrategy(BaseStrategy):
             )
 
         return rendered
+
+    def _create_note_detector(self, chapters, patterns: List[str] | None) -> FootnoteDetector:
+        """
+        Build a detector restricted to the notes that exist.
+
+        When the PDF marks references as superscripts, those are reliable and the
+        text patterns (which also match "vol. 2" or "(3)") are not needed.
+        """
+        blocks: List[tuple] = []
+        self._collect_chapter_blocks(chapters, blocks)
+        notes = {b.endnote_num for _, b in blocks if b.role == "endnote" and b.endnote_num is not None}
+
+        superscripts = FootnoteDetector(patterns=["superscript_marker"], valid_numbers=notes)
+        marked = set()
+        for _, block in blocks:
+            if block.role != "endnote":
+                marked.update(r.number for r in superscripts.find_references(block.original_block.text))
+        if notes and len(marked) >= len(notes) * 0.5:
+            return superscripts
+
+        base = patterns or FootnoteDetector().active_patterns
+        return FootnoteDetector(patterns=["superscript_marker", *base], valid_numbers=notes)
+
+    def _link_notes(self, html: str, detector: FootnoteDetector | None, endnotes_filename: str | None) -> str:
+        if not detector or not endnotes_filename:
+            return html
+        return detector.convert_to_hyperlinks(html, endnotes_filename)
 
     def _index_images(self, images: List[ImageResource]) -> Dict[int, ImageResource]:
         def sort_key(img: ImageResource):
@@ -466,12 +517,13 @@ class SimpleStrategy(BaseStrategy):
         image_by_index: Dict[int, ImageResource],
         chapter_file_index: int,
         include_heading: bool = False,
-        footnote_patterns: List[str] | None = None
+        detector: FootnoteDetector | None = None
     ) -> str:
         html_parts = []
         if include_heading:
             level = max(2, min(6, chapter.level))
-            html_parts.append(f"<h{level}>{self._escape_html(chapter.title)}</h{level}>")
+            title = self._link_notes(self._escape_html(chapter.title), detector, endnotes_filename)
+            html_parts.append(f"<h{level}>{title}</h{level}>")
 
         blocks = getattr(chapter, "content_blocks", [])
         images = images_by_chapter.get(id(chapter), [])
@@ -483,7 +535,7 @@ class SimpleStrategy(BaseStrategy):
                 image_by_index=image_by_index,
                 chapter_file_index=chapter_file_index,
                 skip_heading_title=chapter.title,
-                footnote_patterns=footnote_patterns
+                detector=detector
             )
         )
 
@@ -496,7 +548,7 @@ class SimpleStrategy(BaseStrategy):
                 image_by_index=image_by_index,
                 chapter_file_index=chapter_file_index,
                 include_heading=True,
-                footnote_patterns=footnote_patterns
+                detector=detector
             )
             )
 
@@ -510,7 +562,7 @@ class SimpleStrategy(BaseStrategy):
         image_by_index: Dict[int, ImageResource],
         chapter_file_index: int,
         skip_heading_title: str | None = None,
-        footnote_patterns: List[str] | None = None
+        detector: FootnoteDetector | None = None
     ) -> str:
         items = []
         for block in blocks:
@@ -522,7 +574,6 @@ class SimpleStrategy(BaseStrategy):
 
         items.sort(key=lambda item: (item[2], item[3], item[4], 0 if item[0] == "text" else 1))
 
-        detector = FootnoteDetector(patterns=footnote_patterns) if endnotes_filename else None
         html_parts = []
         current_paragraph = ""
         prev_text_block = None
@@ -531,10 +582,9 @@ class SimpleStrategy(BaseStrategy):
             nonlocal current_paragraph
             if not current_paragraph:
                 return
-            escaped = self._escape_html(current_paragraph.strip())
+            escaped = self._escape_html(current_paragraph.strip().rstrip("\u00ad"))
             escaped = self._link_figure_refs(escaped, image_by_index, chapter_file_index)
-            if detector:
-                escaped = detector.convert_to_hyperlinks(escaped, endnotes_filename)
+            escaped = self._link_notes(escaped, detector, endnotes_filename)
             html_parts.append(f"<p>{escaped}</p>")
             current_paragraph = ""
 
@@ -554,14 +604,15 @@ class SimpleStrategy(BaseStrategy):
             if payload.role.startswith("h") and payload.role[1:].isdigit():
                 flush_paragraph()
                 level = max(2, min(6, int(payload.role[1:])))
-                html_parts.append(f"<h{level}>{self._escape_html(text)}</h{level}>")
+                heading = self._link_notes(self._escape_html(text), detector, endnotes_filename)
+                html_parts.append(f"<h{level}>{heading}</h{level}>")
                 prev_text_block = payload.original_block
                 continue
 
             if not current_paragraph:
                 current_paragraph = text
             elif self._is_continuation(prev_text_block, payload.original_block, current_paragraph, text):
-                current_paragraph += " " + text
+                current_paragraph = join_text(current_paragraph, text)
             else:
                 flush_paragraph()
                 current_paragraph = text
@@ -627,33 +678,7 @@ class SimpleStrategy(BaseStrategy):
         prev_text: str,
         curr_text: str
     ) -> bool:
-        if not prev_text or not curr_text:
-            return False
-
-        prev_ends_sentence = prev_text.rstrip()[-1] in ".!?:;"
-        curr_starts_lower = curr_text[0].islower()
-        prev_ends_hyphen = prev_text.rstrip().endswith("-")
-
-        if prev_ends_hyphen:
-            return True
-        if not prev_ends_sentence and curr_starts_lower:
-            return True
-
-        if not prev_block or not curr_block:
-            return False
-
-        gap = max(0.0, curr_block.y0 - prev_block.y1)
-        font_size = max(prev_block.font_size, curr_block.font_size, 1.0)
-        line_height = font_size * 1.25
-        indent_delta = curr_block.x0 - prev_block.x0
-        indent_threshold = font_size * 1.2
-
-        if gap > line_height * 1.5:
-            return False
-        if indent_delta > indent_threshold * 1.5 and gap >= line_height * 0.6:
-            return False
-
-        return gap <= line_height * 0.75 and abs(indent_delta) <= indent_threshold
+        return is_continuation(prev_block, curr_block, prev_text, curr_text)
 
     def _normalize_level(self, level: int) -> int:
         return max(1, min(3, level))

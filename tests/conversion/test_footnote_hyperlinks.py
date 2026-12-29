@@ -332,3 +332,32 @@ class TestFootnoteIntegration:
         # Should have anchor and backlink
         assert 'id="note1"' in html
         assert 'href="chapter1.xhtml#ref1"' in html
+
+
+class TestExistingNotesOnly:
+    """Links are created only for notes that exist, and the first one is an anchor."""
+
+    def test_unknown_numbers_are_left_as_text(self):
+        detector = FootnoteDetector(patterns=['paren'], valid_numbers={1})
+
+        assert detector.convert_to_hyperlinks("Issue (3) only.", "n.xhtml") == "Issue (3) only."
+
+    def test_first_reference_gets_backlink_target(self):
+        detector = FootnoteDetector(patterns=['superscript_marker'], valid_numbers={1})
+        result = detector.convert_to_hyperlinks("One¹ and again¹.", "n.xhtml")
+
+        assert result.count('href="n.xhtml#note1"') == 2
+        assert result.count('id="ref1"') == 1
+
+    def test_backlinks_follow_the_file_of_each_reference(self):
+        blocks = [
+            SemanticBlock(
+                original_block=TextBlock(f"{n}  Note.", 1, 0, 0, 1, 1, "Arial", 8, 0),
+                role="endnote", endnote_num=n,
+            ) for n in (1, 2, 2)
+        ]
+        html = EndnoteFormatter().format_endnotes_with_backlinks(blocks, {1: "chapter3.xhtml"})
+
+        assert 'href="chapter3.xhtml#ref1"' in html
+        assert "#ref2" not in html  # never referenced
+        assert html.count('id="note2"') == 1

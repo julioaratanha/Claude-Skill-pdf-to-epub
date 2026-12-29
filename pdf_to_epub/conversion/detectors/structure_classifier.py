@@ -1,6 +1,7 @@
 # ADAPTABLE: Heading detection heuristics can be tuned
 # See ~/.claude/skills/pdf-to-epub/reference/code-adaptation.md
 import re
+from collections import Counter
 from typing import List, Dict
 from .models import TextBlock, SemanticBlock
 from .font_analyzer import FontAnalyzer
@@ -95,8 +96,30 @@ class StructureClassifier:
                 endnote_num=endnote_num  # Store parsed endnote number
             )
             semantic_blocks.append(sb)
-            
+
+        self._unify_heading_levels(semantic_blocks, body_size)
         return semantic_blocks
+
+    def _unify_heading_levels(self, blocks: List[SemanticBlock], body_size: float) -> None:
+        """
+        Give headings set in the same large style the same level.
+
+        Scores also depend on spacing and length, so equal section titles could
+        otherwise land on different levels.
+        """
+        roles_by_style: Dict[tuple, Counter] = {}
+        for block in blocks:
+            if block.role.startswith("h") and block.original_block.font_size > body_size * 1.2:
+                roles_by_style.setdefault(self._style_key(block), Counter())[block.role] += 1
+
+        for block in blocks:
+            roles = roles_by_style.get(self._style_key(block))
+            if roles and block.role.startswith("h"):
+                block.role = roles.most_common(1)[0][0]
+
+    def _style_key(self, block: SemanticBlock) -> tuple:
+        source = block.original_block
+        return (source.font_name, round(source.font_size, 1), source.flags)
 
     def _calculate_heading_score(self, block: TextBlock, prev: TextBlock, next_b: TextBlock, body_size: float, body_flags: int) -> tuple[float, list]:
         score = 0.0
